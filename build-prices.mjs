@@ -2,14 +2,14 @@
 // Preserve the original full file and publish a small status page and one JSON per set.
 import { spawnSync } from 'node:child_process';
 import { gunzipSync } from 'node:zlib';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const CS = 'https://www.cardsphere.com/rest/v2/bulk-data/pricing';
 const CK = 'https://api.cardkingdom.com/api/v2/pricelist';
 const MP = 'https://manapool.com/api/v1/prices/';
-const UA = 'ScryfallEnhanced-PriceJob/2.2 (+https://github.com/off-whikoma/scryprices)';
+const UA = 'ScryfallEnhanced-PriceJob/2.6.0 (+https://github.com/off-whikoma/scryprices)';
 const amount = v => (typeof v === 'number' || typeof v === 'string') &&
   Number.isFinite(Number(v)) && Number(v) > 0;
 const dollars = cents => (Number(cents) / 100).toFixed(2);
@@ -64,7 +64,10 @@ export function parseManaPool(json) {
     const url = productUrl(p.url, 'https://manapool.com/');
     // Use the same price basis for each finish. Missing values stay blank.
     for (const [finish, field] of [['nonfoil','price_cents'], ['foil','price_cents_foil'], ['etched','price_cents_etched']]) {
-      if (amount(p[field])) out.push({ id, key, finish, price: dollars(p[field]), url });
+      if (amount(p[field])) {
+        const product = productNumber(p.tcgplayer_product_id);
+        out.push({ id, key, finish, price: dollars(p[field]), url, ...(product ? { tcgId: product } : {}) });
+      }
     }
   }
   return out;
@@ -130,7 +133,7 @@ export function parseManaPoolCsv(text) {
   const canonical = s => s.toLowerCase().replace(/[^a-z0-9]/g, '');
   const columns = header.map(canonical);
   const wanted = ['scryfall_id', 'set_code', 'number', 'url',
-    'price_cents', 'price_cents_foil', 'price_cents_etched'];
+    'price_cents', 'price_cents_foil', 'price_cents_etched', 'tcgplayer_product_id'];
   const indices = wanted.map(k => columns.indexOf(canonical(k)));
   if ((indices[0] < 0 && (indices[1] < 0 || indices[2] < 0)) || indices[4] < 0) {
     throw new Error('Unrecognized singles CSV header');
@@ -322,6 +325,7 @@ export function build(cs, ck, mp = [], keys = new Map()) {
     const key = keys.get(r.id) || r.key;
     if (!key) continue;
     if (r.id) keys.set(r.id, key);
+    if (r.tcgId) slot(key).tcgId = r.tcgId;
     const store = slot(key).mp ??= {};
     store[r.finish] = { price: r.price, url: r.url };
   }
@@ -342,7 +346,148 @@ async function get(url, name, asText = false) {
   catch { throw new Error('Unreadable response from ' + name); }
 }
 
-export async function publish(doc, out, manaPool, extras) {
+// TCGCSV mirrors TCGplayer once a day. Only request Magic group prices, in
+// series, and reuse the last published export between fresh Actions runners.
+const TCG_BASE = 'https://tcgcsv.com/';
+const TCG_CACHE = 'https://off-whikoma.github.io/scryprices/tcg.json';
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const productNumber = val => Number.isSafeInteger(Number(val)) && Number(val) > 0 ? Number(val) : null;
+const validStamp = s => typeof s === 'string' && Number.isFinite(Date.parse(s));
+const validCatalog = c => c?.schema === 1 && validStamp(c.asOf) && c.prices &&
+  typeof c.prices === 'object' && !Array.isArray(c.prices) && Object.keys(c.prices).length > 0;
+
+// Each product uses integer USD cents in [normal, foil, etched] order.
+// A missing low never inherits the product's market price or another finish.
+export function mergeTcgPrices(prices, rows) {
+  for (const p of rows) {
+    const id = productNumber(p.productId);
+    const type = String(p.subTypeName || '').toLowerCase().replace(/[\s-]/g, '');
+    const offset = ['normal','nonfoil'].includes(type) ? 0 : type === 'foil' ? 1 :
+      ['etched','etchedfoil','foiletched'].includes(type) ? 2 : -1;
+    if (!id || offset < 0 || !amount(p.lowPrice)) continue;
+    const cents = Math.round(Number(p.lowPrice) * 100);
+    if (!Number.isSafeInteger(cents) || cents <= 0) continue;
+    const row = prices[id] ??= [];
+    row[offset] = Math.min(row[offset] ?? Infinity, cents);
+  }
+}
+
+async function requestTcg(url, plain = false) {
+  const res = await fetch(url, {
+    headers: { 'User-Agent': UA, Accept: plain ? 'text/plain' : 'application/json' },
+    signal: AbortSignal.timeout(30000)
+  });
+  if (!res.ok) throw Object.assign(new Error('HTTP ' + res.status), { status: res.status });
+  if (plain) return (await res.text()).trim();
+  return res.json();
+}
+
+async function previousCatalog(out) {
+  try {
+    const prior = JSON.parse(await readFile(join(dirname(out), 'tcg.json'), 'utf8'));
+    if (validCatalog(prior)) return prior;
+  } catch { /* first run or clean working directory */ }
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    try {
+      const prior = await requestTcg(TCG_CACHE + '?check=' + Date.now());
+      if (validCatalog(prior)) return prior;
+    } catch (err) {
+      if (err.status !== 404) console.warn('TCGplayer cache unavailable:', err.message);
+    }
+  }
+  return null;
+}
+
+export async function loadTcg(out, request = requestTcg, wait = pause, previous = previousCatalog) {
+  let prior = null;
+  try {
+    const timestamp = await request(TCG_BASE + 'last-updated.txt', true);
+    if (!validStamp(timestamp)) throw new Error('Invalid TCGCSV timestamp');
+    const asOf = new Date(timestamp).toISOString();
+    prior = await previous(out);
+    const same = prior && Date.parse(prior.asOf) >= Date.parse(asOf);
+    if (same && !prior.missing?.length) {
+      console.log('Reusing unchanged TCGCSV snapshot', prior.asOf);
+      return { catalog: prior, reused: true };
+    }
+    const results = async path => {
+      await wait(125);
+      const body = await request(TCG_BASE + 'tcgplayer/1/' + path);
+      if (body?.success === false || !Array.isArray(body?.results)) throw new Error('Invalid response for ' + path);
+      return body.results;
+    };
+    // A retry of a partial build downloads only the groups that failed.
+    const ids = same ? prior.missing : (await results('groups')).map(group => group.groupId);
+    const groups = [...new Set(ids.map(productNumber).filter(Boolean))];
+    if (!groups.length) throw new Error('No Magic groups in TCGCSV');
+    const prices = same ? { ...prior.prices } : Object.create(null);
+    const missing = [];
+    let consecutiveErrors = 0;
+    console.log('Loading TCGCSV pricing for', groups.length, 'Magic groups');
+    for (const [i, id] of groups.entries()) {
+      if (i && i % 100 === 0) console.log('TCGCSV progress', i, 'of', groups.length);
+      try {
+        mergeTcgPrices(prices, await results(id + '/prices'));
+        consecutiveErrors = 0;
+      } catch (err) {
+        missing.push(id);
+        console.warn('TCGCSV group', id, err.message);
+        if ([401,403,429].includes(err.status) || ++consecutiveErrors >= 4) {
+          missing.push(...groups.slice(i + 1));
+          break;
+        }
+      }
+    }
+    if (!Object.keys(prices).length) throw new Error('No usable TCGplayer lows');
+    if (missing.length) console.warn('::warning::TCGCSV missing ' + missing.length + ' groups. Unmatched links keep Scryfall prices.');
+    const catalog = { schema: 1, asOf, groups: same ? prior.groups : groups.length, missing, prices };
+    console.log('TCGplayer Low via TCGCSV', asOf, Object.keys(prices).length, 'priced products');
+    return { catalog };
+  } catch (error) {
+    console.warn('::warning::TCGCSV unavailable: ' + error.message + '. Keeping Scryfall prices.');
+    return { catalog: null, error: error.message };
+  }
+}
+
+async function writeTcg(dir, snapshot) {
+  const { catalog, error, reused } = snapshot || {};
+  if (!validCatalog(catalog)) return { products: 0, error: error || 'No TCGCSV data' };
+  const { prices, asOf, groups, missing } = catalog;
+  // Keep tcg.json for tomorrow's sync. Each browser needs only small buckets.
+  const buckets = new Map();
+  for (const [id, values] of Object.entries(prices)) {
+    if (!productNumber(id) || !Array.isArray(values)) continue;
+    const bucket = Math.floor(Number(id) / 10000);
+    if (!buckets.has(bucket)) buckets.set(bucket, Object.create(null));
+    buckets.get(bucket)[id] = values;
+  }
+  await mkdir(join(dir, 'tcg'), { recursive: true });
+  await writeFile(join(dir, 'tcg.json'), JSON.stringify(catalog));
+  for (const [bucket, data] of buckets) {
+    await writeFile(join(dir, 'tcg', bucket + '.json'), JSON.stringify({ asOf, prices: data }));
+  }
+  return { source: 'TCGCSV', field: 'lowPrice', asOf, products: Object.keys(prices).length, groups,
+    missingGroups: missing?.length || 0, reused: !!reused, buckets: [...buckets.keys()].sort((a,b) => a-b) };
+}
+
+// Prefer the actual English listing when it reconciles with the fee-inclusive
+// quote for this exact finish. Never switch conditions just to get a cheaper price.
+export function attachManaPoolLows(doc, extras) {
+  for (const cards of extras.bySet.values()) {
+    for (const [key, data] of Object.entries(cards)) {
+      const mp = doc.prices[key]?.mp;
+      if (!mp) continue;
+      for (const [lang, , code, cents] of data.variants || []) {
+        const finish = { NF: 'nonfoil', FO: 'foil', EF: 'etched' }[code];
+        const quote = finish && mp[finish];
+        if (lang !== 'EN' || !quote || quote.beforeFee) continue;
+        if (Math.round(cents * 1042 / 1000) === Math.round(Number(quote.price) * 100)) quote.beforeFee = dollars(cents);
+      }
+    }
+  }
+}
+
+export async function publish(doc, out, manaPool, extras, tcgSnapshot) {
   const dir = dirname(out);
   const bySet = new Map();
   const counts = { cs: 0, ck: 0, mp: 0 };
@@ -359,8 +504,10 @@ export async function publish(doc, out, manaPool, extras) {
   }
   console.log('Priced printings by store', counts);
   if (!counts.cs || !counts.ck) throw new Error('No matched Cardsphere or Card Kingdom prices. Keeping previous deployment.');
-  if (!counts.mp) console.warn('::warning::No Mana Pool prices. Publishing Cardsphere and Card Kingdom only.');
-  const status = { updated: doc.updated, counts, printings: Object.keys(doc.prices).length,
+  if (!counts.mp) console.warn('::warning::No Mana Pool prices. Publishing the available stores.');
+  const tcgplayer = await writeTcg(dir, tcgSnapshot);
+  console.log('TCGplayer products with listing lows', tcgplayer.products);
+  const status = { updated: doc.updated, counts, tcgplayer, printings: Object.keys(doc.prices).length,
     manaPool, example, sets: [...bySet.keys()].sort() };
   await mkdir(join(dir, 'sets'), { recursive: true });
   await writeFile(out, JSON.stringify(doc));
@@ -384,6 +531,8 @@ export async function publish(doc, out, manaPool, extras) {
     await appendFile(process.env.GITHUB_STEP_SUMMARY,
       '### Priced printings\n\n| Cardsphere | Card Kingdom | Mana Pool |\n|---:|---:|---:|\n| ' +
       counts.cs + ' | ' + counts.ck + ' | ' + counts.mp + ' |\n\n' +
+      'TCGplayer Low via TCGCSV · ' + tcgplayer.products + ' products' +
+      (tcgplayer.asOf ? ' · ' + tcgplayer.asOf + ' · ' + tcgplayer.missingGroups + ' missing groups' : ' · unavailable') + '\n\n' +
       (extras ? '| Variants | Unique copies | Sealed products |\n|---:|---:|---:|\n| ' +
         ['variants','unique','sealed'].map(k => manaPool[k].format ? manaPool[k].count : 'unavailable').join(' | ') +
         ' |\n\n' : '') +
@@ -402,7 +551,11 @@ async function main() {
   const keys = new Map();
   const doc = build(cs, ck, records, keys);
   const extras = collectExtras(keys, report);
-  await publish(doc, process.argv[2] || 'prices.json', report, extras);
+  attachManaPoolLows(doc, extras);
+  const out = process.argv[2] || 'prices.json';
+  const tcg = await loadTcg(out);
+  doc.updated = new Date().toISOString();
+  await publish(doc, out, report, extras, tcg);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
