@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 const CS = 'https://www.cardsphere.com/rest/v2/bulk-data/pricing';
 const CK = 'https://api.cardkingdom.com/api/v2/pricelist';
 const MP = 'https://manapool.com/api/v1/prices/';
-const UA = 'ScryfallEnhanced-PriceJob/2.6.0 (+https://github.com/off-whikoma/scryprices)';
+const UA = 'ScryfallEnhanced-PriceJob/2.6.0 (+https://github.com/off-whikoma/ScryPrices)';
 const amount = v => (typeof v === 'number' || typeof v === 'string') &&
   Number.isFinite(Number(v)) && Number(v) > 0;
 const dollars = cents => (Number(cents) / 100).toFixed(2);
