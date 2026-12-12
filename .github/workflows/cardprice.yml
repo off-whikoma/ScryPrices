@@ -1,7 +1,7 @@
 name: Card Prices DB Daily Run
 on:
   schedule:
-    - cron: '17 9 * * *'   # once a day, after the feeds have updated
+- cron: '0 */8 * * *'   # every 8 hours on the hour (00:00, 08:00, and 16:00 UTC)
   workflow_dispatch:        # also runnable by hand from the Actions tab
 permissions:
   contents: read
