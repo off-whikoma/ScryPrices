@@ -36,7 +36,11 @@ export function parseCardsphereJsonl(text) {
     const id = cleanId(p.scryfall_id);
     const key = keyFor(p.sf_set_code, p.collector_number);
     if (!id || !key || !['N','F'].includes(p.finish)) continue;
-    out.push({ id, key, foil: p.finish === 'F', cents: p.price });
+    // A printing can have different Cardsphere IDs for each finish.
+    const csId = Number(p.cardsphere_id);
+    const url = /^[1-9]\d*$/.test(String(p.cardsphere_id)) && Number.isSafeInteger(csId)
+      ? 'https://www.cardsphere.com/cards/' + csId : undefined;
+    out.push({ id, key, foil: p.finish === 'F', cents: p.price, url });
   }
   return out;
 }
@@ -318,7 +322,11 @@ export function build(cs, ck, mp = [], keys = new Map()) {
   const slot = key => prices[key] ??= { cs: {}, ck: {} };
   for (const r of cs) {
     keys.set(r.id, r.key);
-    if (amount(r.cents)) slot(r.key).cs[r.foil ? 'foil' : 'nonfoil'] = dollars(r.cents);
+    if (amount(r.cents)) {
+      const price = dollars(r.cents);
+      // Store the URL with its own quote. Old exports without IDs still work.
+      slot(r.key).cs[r.foil ? 'foil' : 'nonfoil'] = r.url ? { price, url: r.url } : price;
+    }
   }
   for (const r of mp) {
     // Prefer Cardsphere's Scryfall numbering when the two providers disagree.
@@ -349,7 +357,7 @@ async function get(url, name, asText = false) {
 // TCGCSV mirrors TCGplayer once a day. Only request Magic group prices, in
 // series, and reuse the last published export between fresh Actions runners.
 const TCG_BASE = 'https://tcgcsv.com/';
-const TCG_CACHE = 'https://off-whikoma.github.io/scryprices/tcg.json';
+const TCG_CACHE = 'https://off-whikoma.github.io/ScryPrices/tcg.json';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const productNumber = val => Number.isSafeInteger(Number(val)) && Number(val) > 0 ? Number(val) : null;
 const validStamp = s => typeof s === 'string' && Number.isFinite(Date.parse(s));
@@ -492,12 +500,14 @@ export async function publish(doc, out, manaPool, extras, tcgSnapshot) {
   const bySet = new Map();
   const counts = { cs: 0, ck: 0, mp: 0 };
   let example;
+  let cardsphereLinks = 0;
   for (const [key, entry] of Object.entries(doc.prices)) {
     const set = key.split('/')[0];
     if (!bySet.has(set)) bySet.set(set, Object.create(null));
     bySet.get(set)[key] = entry;
     const present = Object.keys(counts).filter(k => Object.keys(entry[k] || {}).length);
     for (const store of present) counts[store]++;
+    if (Object.values(entry.cs || {}).some(quote => quote?.url)) cardsphereLinks++;
     if (!example && present.length === 3 && /^[a-z0-9]+\/\d+$/.test(key)) {
       example = { card: 'https://scryfall.com/card/' + key, key, prices: entry };
     }
@@ -508,7 +518,7 @@ export async function publish(doc, out, manaPool, extras, tcgSnapshot) {
   const tcgplayer = await writeTcg(dir, tcgSnapshot);
   console.log('TCGplayer products with listing lows', tcgplayer.products);
   const status = { updated: doc.updated, counts, tcgplayer, printings: Object.keys(doc.prices).length,
-    manaPool, example, sets: [...bySet.keys()].sort() };
+    cardsphere: { linkedPrintings: cardsphereLinks }, manaPool, example, sets: [...bySet.keys()].sort() };
   await mkdir(join(dir, 'sets'), { recursive: true });
   await writeFile(out, JSON.stringify(doc));
   for (const [set, prices] of bySet) {
@@ -531,12 +541,13 @@ export async function publish(doc, out, manaPool, extras, tcgSnapshot) {
     await appendFile(process.env.GITHUB_STEP_SUMMARY,
       '### Priced printings\n\n| Cardsphere | Card Kingdom | Mana Pool |\n|---:|---:|---:|\n| ' +
       counts.cs + ' | ' + counts.ck + ' | ' + counts.mp + ' |\n\n' +
+      'Cardsphere direct links · ' + cardsphereLinks + ' of ' + counts.cs + ' printings\n\n' +
       'TCGplayer Low via TCGCSV · ' + tcgplayer.products + ' products' +
       (tcgplayer.asOf ? ' · ' + tcgplayer.asOf + ' · ' + tcgplayer.missingGroups + ' missing groups' : ' · unavailable') + '\n\n' +
       (extras ? '| Variants | Unique copies | Sealed products |\n|---:|---:|---:|\n| ' +
         ['variants','unique','sealed'].map(k => manaPool[k].format ? manaPool[k].count : 'unavailable').join(' | ') +
         ' |\n\n' : '') +
-      (process.env.GITHUB_RUN_ID ? '[Check the deployed counts after deploy finishes](https://off-whikoma.github.io/scryprices/status.json?run=' +
+      (process.env.GITHUB_RUN_ID ? '[Check the deployed counts after deploy finishes](https://off-whikoma.github.io/ScryPrices/status.json?run=' +
         process.env.GITHUB_RUN_ID + '-' + process.env.GITHUB_RUN_ATTEMPT + ')\n\n' : '') +
       (example ? '[Test a printing with all three prices](' + example.card + ')\n' : 'No shared example found.\n'));
   }
