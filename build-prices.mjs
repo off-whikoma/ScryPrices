@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 const CS = 'https://www.cardsphere.com/rest/v2/bulk-data/pricing';
 const CK = 'https://api.cardkingdom.com/api/v2/pricelist';
 const MP = 'https://manapool.com/api/v1/prices/';
-const UA = 'ScryfallEnhanced-PriceJob/2.6.0 (+https://github.com/off-whikoma/ScryPrices)';
+const UA = 'ScryfallEnhanced-PriceJob/2.9.2 (+https://github.com/off-whikoma/ScryPrices)';
 const amount = v => (typeof v === 'number' || typeof v === 'string') &&
   Number.isFinite(Number(v)) && Number(v) > 0;
 const dollars = cents => (Number(cents) / 100).toFixed(2);
@@ -361,19 +361,19 @@ const TCG_CACHE = 'https://off-whikoma.github.io/ScryPrices/tcg.json';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const productNumber = val => Number.isSafeInteger(Number(val)) && Number(val) > 0 ? Number(val) : null;
 const validStamp = s => typeof s === 'string' && Number.isFinite(Date.parse(s));
-const validCatalog = c => c?.schema === 1 && validStamp(c.asOf) && c.prices &&
+const validCatalog = c => c?.schema === 2 && c.market && Object.keys(c.market).length > 0 && validStamp(c.asOf) && c.prices &&
   typeof c.prices === 'object' && !Array.isArray(c.prices) && Object.keys(c.prices).length > 0;
 
 // Each product uses integer USD cents in [normal, foil, etched] order.
 // A missing low never inherits the product's market price or another finish.
-export function mergeTcgPrices(prices, rows) {
+export function mergeTcgPrices(prices, rows, field = 'lowPrice') {
   for (const p of rows) {
     const id = productNumber(p.productId);
     const type = String(p.subTypeName || '').toLowerCase().replace(/[\s-]/g, '');
     const offset = ['normal','nonfoil'].includes(type) ? 0 : type === 'foil' ? 1 :
       ['etched','etchedfoil','foiletched'].includes(type) ? 2 : -1;
-    if (!id || offset < 0 || !amount(p.lowPrice)) continue;
-    const cents = Math.round(Number(p.lowPrice) * 100);
+    if (!id || offset < 0 || !amount(p[field])) continue;
+    const cents = Math.round(Number(p[field]) * 100);
     if (!Number.isSafeInteger(cents) || cents <= 0) continue;
     const row = prices[id] ??= [];
     row[offset] = Math.min(row[offset] ?? Infinity, cents);
@@ -413,6 +413,7 @@ export async function loadTcg(out, request = requestTcg, wait = pause, previous 
     if (!validStamp(timestamp)) throw new Error('Invalid TCGCSV timestamp');
     const asOf = new Date(timestamp).toISOString();
     prior = await previous(out);
+    if (!validCatalog(prior)) prior = null;
     const same = prior && Date.parse(prior.asOf) >= Date.parse(asOf);
     if (same && !prior.missing?.length) {
       console.log('Reusing unchanged TCGCSV snapshot', prior.asOf);
@@ -428,6 +429,7 @@ export async function loadTcg(out, request = requestTcg, wait = pause, previous 
     const ids = same ? prior.missing : (await results('groups')).map(group => group.groupId);
     const groups = [...new Set(ids.map(productNumber).filter(Boolean))];
     if (!groups.length) throw new Error('No Magic groups in TCGCSV');
+    const market = same ? { ...prior.market } : Object.create(null);
     const prices = same ? { ...prior.prices } : Object.create(null);
     const missing = [];
     let consecutiveErrors = 0;
@@ -435,7 +437,9 @@ export async function loadTcg(out, request = requestTcg, wait = pause, previous 
     for (const [i, id] of groups.entries()) {
       if (i && i % 100 === 0) console.log('TCGCSV progress', i, 'of', groups.length);
       try {
-        mergeTcgPrices(prices, await results(id + '/prices'));
+        const rows = await results(id + '/prices');
+        mergeTcgPrices(prices, rows);
+        mergeTcgPrices(market, rows, 'marketPrice');
         consecutiveErrors = 0;
       } catch (err) {
         missing.push(id);
@@ -448,8 +452,9 @@ export async function loadTcg(out, request = requestTcg, wait = pause, previous 
     }
     if (!Object.keys(prices).length) throw new Error('No usable TCGplayer lows');
     if (missing.length) console.warn('::warning::TCGCSV missing ' + missing.length + ' groups. Unmatched links keep Scryfall prices.');
-    const catalog = { schema: 1, asOf, groups: same ? prior.groups : groups.length, missing, prices };
-    console.log('TCGplayer Low via TCGCSV', asOf, Object.keys(prices).length, 'priced products');
+    if (!Object.keys(market).length) throw new Error('No usable TCGplayer market prices');
+    const catalog = { schema: 2, market, asOf, groups: same ? prior.groups : groups.length, missing, prices };
+    console.log('TCGplayer Low and Market via TCGCSV', asOf, Object.keys(prices).length, 'priced products');
     return { catalog };
   } catch (error) {
     console.warn('::warning::TCGCSV unavailable: ' + error.message + '. Keeping Scryfall prices.');
@@ -460,21 +465,24 @@ export async function loadTcg(out, request = requestTcg, wait = pause, previous 
 async function writeTcg(dir, snapshot) {
   const { catalog, error, reused } = snapshot || {};
   if (!validCatalog(catalog)) return { products: 0, error: error || 'No TCGCSV data' };
-  const { prices, asOf, groups, missing } = catalog;
+  const { prices, market, asOf, groups, missing } = catalog;
   // Keep tcg.json for tomorrow's sync. Each browser needs only small buckets.
   const buckets = new Map();
-  for (const [id, values] of Object.entries(prices)) {
-    if (!productNumber(id) || !Array.isArray(values)) continue;
-    const bucket = Math.floor(Number(id) / 10000);
-    if (!buckets.has(bucket)) buckets.set(bucket, Object.create(null));
-    buckets.get(bucket)[id] = values;
+  // Older userscripts still read "prices" as Low. Keep Market distinct.
+  for (const [field, table] of Object.entries({prices, market})) {
+    for (const [id, values] of Object.entries(table)) {
+      if (!productNumber(id) || !Array.isArray(values)) continue;
+      const bucket = Math.floor(Number(id) / 10000);
+      if (!buckets.has(bucket)) buckets.set(bucket, {prices:{}, market:{}});
+      buckets.get(bucket)[field][id] = values;
+    }
   }
   await mkdir(join(dir, 'tcg'), { recursive: true });
   await writeFile(join(dir, 'tcg.json'), JSON.stringify(catalog));
   for (const [bucket, data] of buckets) {
-    await writeFile(join(dir, 'tcg', bucket + '.json'), JSON.stringify({ asOf, prices: data }));
+    await writeFile(join(dir, 'tcg', bucket + '.json'), JSON.stringify({ asOf, ...data }));
   }
-  return { source: 'TCGCSV', field: 'lowPrice', asOf, products: Object.keys(prices).length, groups,
+  return { source: 'TCGCSV', field: 'lowPrice', marketField: 'marketPrice', marketProducts: Object.keys(market).length, asOf, products: Object.keys(prices).length, groups,
     missingGroups: missing?.length || 0, reused: !!reused, buckets: [...buckets.keys()].sort((a,b) => a-b) };
 }
 
@@ -542,7 +550,7 @@ export async function publish(doc, out, manaPool, extras, tcgSnapshot) {
       '### Priced printings\n\n| Cardsphere | Card Kingdom | Mana Pool |\n|---:|---:|---:|\n| ' +
       counts.cs + ' | ' + counts.ck + ' | ' + counts.mp + ' |\n\n' +
       'Cardsphere direct links · ' + cardsphereLinks + ' of ' + counts.cs + ' printings\n\n' +
-      'TCGplayer Low via TCGCSV · ' + tcgplayer.products + ' products' +
+      'TCGplayer Low and Market via TCGCSV · ' + tcgplayer.products + ' products' +
       (tcgplayer.asOf ? ' · ' + tcgplayer.asOf + ' · ' + tcgplayer.missingGroups + ' missing groups' : ' · unavailable') + '\n\n' +
       (extras ? '| Variants | Unique copies | Sealed products |\n|---:|---:|---:|\n| ' +
         ['variants','unique','sealed'].map(k => manaPool[k].format ? manaPool[k].count : 'unavailable').join(' | ') +
