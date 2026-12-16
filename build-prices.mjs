@@ -182,9 +182,7 @@ export function loadManaPool(download = downloadManaPool) {
   return { records: [], report: { format: null, errors } };
 }
 
-// Separate the four sources. Only /prices/singles belongs in the regular
-// price column. Variant lows exclude buyer fees, and unique copies have
-// individual asking prices. Sealed products do not have collector numbers.
+// Variant lows exclude buyer fees. Unique copies have individual asking prices.
 function* variantCsv(body) {
   const rows = csvRows(body);
   const names = (rows.next().value || []).map(s => s.toLowerCase().replace(/[^a-z0-9]/g, ''));
@@ -220,7 +218,6 @@ const shortCode = s => String(s ?? '').trim().toUpperCase();
 const mpUrl = url => productUrl(url, 'https://manapool.com/');
 export function groupExtras(kind, rows, keys) {
   const cards = new Map();
-  const sealed = [];
   let count = 0;
   let seen = 0;
   for (const p of rows) {
@@ -229,37 +226,27 @@ export function groupExtras(kind, rows, keys) {
     const cents = Number(kind === 'unique' ? p.price_cents : p.low_price);
     if (!Number.isSafeInteger(qty) || qty <= 0 || !Number.isSafeInteger(cents) || cents <= 0) continue;
     const language = shortCode(p.language_id);
-    if (kind === 'sealed') {
-      if (!p.product_id || !p.name) continue;
-      sealed.push({
-        id: String(p.product_id), tcgplayer: p.tcgplayer_product_id || undefined,
-        set: String(p.set_code || '').toLowerCase(), name: String(p.name),
-        language, cents, qty, url: mpUrl(p.url)
-      });
+    if (p.product_type && p.product_type !== 'mtg_single') continue;
+    const key = keys.get(cleanId(p.scryfall_id)) || keyFor(p.set_code, p.number);
+    if (!key) continue;
+    if (!cards.has(key)) cards.set(key, []);
+    const finish = shortCode(p.finish_id);
+    const condition = shortCode(p.condition_id);
+    if (kind === 'variants') {
+      // Store a compact tuple per in-stock language, condition and finish.
+      cards.get(key).push([language, condition, finish, cents, qty]);
     } else {
-      if (p.product_type && p.product_type !== 'mtg_single') continue;
-      const key = keys.get(cleanId(p.scryfall_id)) || keyFor(p.set_code, p.number);
-      if (!key) continue;
-      if (!cards.has(key)) cards.set(key, []);
-      const finish = shortCode(p.finish_id);
-      const condition = shortCode(p.condition_id);
-      if (kind === 'variants') {
-        // Store a compact tuple per in-stock language, condition and finish.
-        cards.get(key).push([language, condition, finish, cents, qty]);
-      } else {
-        cards.get(key).push({
-          language, finish, condition, cents, qty,
-          id: p.unique?.unique_product_id || p.product_id,
-          label: uniqueLabel(p.unique || {}), url: mpUrl(p.unique?.url)
-        });
-      }
+      cards.get(key).push({
+        language, finish, condition, cents, qty,
+        id: p.unique?.unique_product_id || p.product_id,
+        label: uniqueLabel(p.unique || {}), url: mpUrl(p.unique?.url)
+      });
     }
     count++;
   }
   if (seen && !count) throw new Error('No usable records among ' + seen + ' rows');
   for (const list of cards.values()) list.sort((a,b) => kind === 'variants' ? a[3] - b[3] : a.cents - b.cents);
-  sealed.sort((a,b) => a.name.localeCompare(b.name) || a.cents - b.cents);
-  return { count, cards, sealed };
+  return { count, cards };
 }
 
 function readExtra(kind, keys, accept, download) {
@@ -275,16 +262,15 @@ function readExtra(kind, keys, accept, download) {
     rows = Array.isArray(json) ? json : json?.data;
     if (!Array.isArray(rows)) throw new Error(details + ', missing data array');
   }
-  const { count, cards, sealed } = groupExtras(kind, rows, keys);
-  return { cards, sealed, report: { count, format, gzip } };
+  const { count, cards } = groupExtras(kind, rows, keys);
+  return { cards, report: { count, format, gzip } };
 }
 
 export function collectExtras(keys, report, download = downloadManaPool) {
   const bySet = new Map();
-  let sealed;
   const blocked = e => /HTTP (401|403|429)\b/.test(e);
   let paused = report.errors?.some(blocked) && !report.format;
-  for (const kind of ['sealed', 'unique', 'variants']) {
+  for (const kind of ['unique', 'variants']) {
     const errors = [];
     // Prefer the smaller CSV for the largest export. JSON is a fallback.
     const formats = kind === 'variants' ? ['text/csv','application/json'] : ['application/json'];
@@ -294,7 +280,6 @@ export function collectExtras(keys, report, download = downloadManaPool) {
       try {
         const extra = readExtra(kind, keys, accept, download);
         report[kind] = { ...extra.report, errors };
-        if (kind === 'sealed') sealed = extra.sealed;
         for (const [key, list] of extra.cards) {
           const set = key.split('/')[0];
           if (!bySet.has(set)) bySet.set(set, Object.create(null));
@@ -314,7 +299,7 @@ export function collectExtras(keys, report, download = downloadManaPool) {
     }
   }
   report.detailSets = [...bySet.keys()].sort();
-  return { bySet, sealed };
+  return { bySet };
 }
 
 export function build(cs, ck, mp = [], keys = new Map()) {
@@ -532,9 +517,6 @@ export async function publish(doc, out, manaPool, extras, tcgSnapshot) {
   for (const [set, prices] of bySet) {
     await writeFile(join(dir, 'sets', set + '.json'), JSON.stringify({ updated: doc.updated, prices }));
   }
-  if (extras?.sealed) {
-    await writeFile(join(dir, 'sealed.json'), JSON.stringify({ updated: doc.updated, products: extras.sealed }));
-  }
   if (extras?.bySet.size) {
     await mkdir(join(dir, 'details'), { recursive: true });
     for (const [set, cards] of extras.bySet) {
@@ -552,8 +534,8 @@ export async function publish(doc, out, manaPool, extras, tcgSnapshot) {
       'Cardsphere direct links · ' + cardsphereLinks + ' of ' + counts.cs + ' printings\n\n' +
       'TCGplayer Low and Market via TCGCSV · ' + tcgplayer.products + ' products' +
       (tcgplayer.asOf ? ' · ' + tcgplayer.asOf + ' · ' + tcgplayer.missingGroups + ' missing groups' : ' · unavailable') + '\n\n' +
-      (extras ? '| Variants | Unique copies | Sealed products |\n|---:|---:|---:|\n| ' +
-        ['variants','unique','sealed'].map(k => manaPool[k].format ? manaPool[k].count : 'unavailable').join(' | ') +
+      (extras ? '| Variants | Unique copies |\n|---:|---:|\n| ' +
+        ['variants','unique'].map(k => manaPool[k].format ? manaPool[k].count : 'unavailable').join(' | ') +
         ' |\n\n' : '') +
       (process.env.GITHUB_RUN_ID ? '[Check the deployed counts after deploy finishes](https://off-whikoma.github.io/ScryPrices/status.json?run=' +
         process.env.GITHUB_RUN_ID + '-' + process.env.GITHUB_RUN_ATTEMPT + ')\n\n' : '') +
